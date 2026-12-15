@@ -64,6 +64,11 @@ export function createFilesModule(env: HostEnv) {
   const { ctx, json, readBody } = env
   const { safeRegistryList } = makeSafeRegistry(ctx)
 
+  /** compat-fix(2026-12-14): DSH 0.3.0 文件面板可能把绝对路径原样放进 session 地址。
+   *  判断解析出的 path 是否已是绝对路径(Windows 盘符 / UNC / POSIX 根),是则不再与工作区拼接。 */
+  const isAbsoluteResourcePath = (p: unknown): boolean =>
+    typeof p === 'string' && (/^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('//') || p.startsWith('/'))
+
   /** 按会话 id 反查它所属的工作区(用官方注册表,不碰会话存储) */
   const findWorkspaceBySession = async (sessionId: string): Promise<WorkspaceLike | undefined> => {
     if (!sessionId) return undefined
@@ -347,7 +352,8 @@ export function createFilesModule(env: HostEnv) {
           return true
         }
         // 真实路径 = 工作区目录 + 相对路径;再过 guardPath(前缀钳制 + 五骨架校验)
-        const abs = resolve(join(ws.path, parsed.path))
+        // compat-fix(2026-12-14): 绝对路径不再拼接工作区,防止 DSH 0.3.0 地址形态把路径翻倍
+        const abs = isAbsoluteResourcePath(parsed.path) ? resolve(parsed.path) : resolve(join(ws.path, parsed.path))
         const guard = await guardPath(abs)
         if (!guard.ok) {
           bootLog(`resolve：${abs} 不在剧本工作区内（工作区「${ws.title ?? ''}」缺骨架或路径越界）`)

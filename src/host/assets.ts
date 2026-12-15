@@ -48,9 +48,20 @@ export function createAssetsModule() {
       res.writeHead(404); res.end('not found')
       return true
     }
+    const st = statSync(target)
+    /* perf-patch(2026-11-19): 大资源(lute 3.7MB)不再每次整段重下——
+     * ETag 弱校验 + no-cache(每次带 If-None-Match 协商,命中即 304,0 字节传输) */
+    const etag = `W/"${st.size.toString(36)}-${st.mtimeMs.toString(36)}"`
+    if (res.req?.headers?.['if-none-match'] === etag) {
+      res.writeHead(304, { etag, 'cache-control': 'no-cache' })
+      res.end()
+      return true
+    }
     res.writeHead(200, {
       'content-type': MIME[extname(target).toLowerCase()] ?? 'application/octet-stream',
       'cache-control': 'no-cache',
+      etag,
+      'accept-ranges': 'none',
     })
     createReadStream(target).pipe(res)
     return true

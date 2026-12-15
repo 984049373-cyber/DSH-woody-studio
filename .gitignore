@@ -1,5 +1,10 @@
 node_modules/
-lib/
 *.log
 .DS_Store
 Thumbs.db
+
+# 本地备份与内部交接文档，不进入公开仓库
+.perf-backup-*/
+.section-edit-backup-*/
+.page-edit-backup-*/
+修改说明-交接文档.md

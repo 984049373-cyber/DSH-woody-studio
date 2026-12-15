@@ -134,6 +134,13 @@ const CSS = `
 .wed-toolbar button.danger-btn { background: #FF6363; color: #fff; border-color: transparent; font-weight: 600; }
 .wed-toolbar button .badge { background: color-mix(in srgb, currentColor 18%, transparent); border-radius: 99px; padding: 0 6px; font-variant-numeric: tabular-nums; }
 
+/* ── 工具栏翻页控件(page-edit v2 2026-12-15) ── */
+.wed-page-nav { display: inline-flex; align-items: center; gap: 2px; margin-left: 4px; }
+.wed-page-nav button { padding: 2px 5px; min-width: 22px; }
+.wed-page-nav select { max-width: 148px; height: 24px; font-size: 12px; border-radius: 6px;
+  border: 1px solid var(--w-border); background: var(--w-btn-bg); color: var(--w-btn-text); }
+.wed-page-nav .wed-page-indicator { font-size: 12px; opacity: .82; white-space: nowrap; margin-left: 4px; }
+
 /* ── 横幅 ── */
 .wed-banner { display: flex; align-items: center; gap: 8px; padding: 5px 12px; font-size: 12px; flex-shrink: 0;
   background: var(--w-accent-soft);
@@ -356,7 +363,7 @@ const fileNameOf = (p: string): string => p.slice(p.lastIndexOf('/') + 1)
 const hanCount = (t: string): number => (t.match(/[一-鿿]/g) || []).length
 const draftKey = (p: string): string => 'woody-draft:' + p
 
-interface Draft { content: string; savedAt: number; baseContent: string }
+interface Draft { content: string; savedAt: number; baseContent: string; sectionIndex?: number }
 
 // ── 引用(照原版 2026-08-04 卡片化方案) ──
 // 6 色循环,明暗两套(原版 --cite-1..6);深浅判定在组件内传入
@@ -658,7 +665,7 @@ function readDraft(path: string): Draft | null {
     if (!raw) return null
     const d = JSON.parse(raw)
     if (typeof d?.content !== 'string') return null
-    return { content: d.content, savedAt: Number(d.savedAt) || 0, baseContent: String(d.baseContent ?? '') }
+    return { content: d.content, savedAt: Number(d.savedAt) || 0, baseContent: String(d.baseContent ?? ''), sectionIndex: typeof d.sectionIndex === 'number' ? d.sectionIndex : undefined }
   } catch { return null }
 }
 function clearDraft(path: string): void { try { localStorage.removeItem(draftKey(path)) } catch {} }
@@ -666,6 +673,321 @@ function clearDraft(path: string): void { try { localStorage.removeItem(draftKey
 // ============================================================
 // 编辑器主体(仅剧本工作区内的 .md 文件会走到这里)
 // ============================================================
+/* ===== page helpers v2 (2026-12-15): episode-aware + budget pages ===== */
+// pagination helpers v2 (2026-12-15): episode-aware + content-budget pages
+const SECTION_ENTER_CHARS = 4500;
+const SECTION_MAX_CHARS = 4500;
+const SECTION_TARGET_CHARS = 3800;
+const SECTION_MIN_CHARS = 3000;
+const SECTION_INDEX_PREFIX = "woody.page.index:";
+const EPISODE_RE = /^第\s*[0-9０-９零〇一二三四五六七八九十百千万两]+\s*集(?:\s|$|[：:·\-—])/;
+
+function sectionLineNumberAt(content, offset) {
+  let n = 1;
+  const lim = Math.min(Math.max(0, offset), content.length);
+  for (let i = 0; i < lim; i++) if (content.charCodeAt(i) === 10) n++;
+  return n;
+}
+
+function splitOversizedText(text, start, end, target, max) {
+  const pieces = [];
+  let cur = start;
+  while (end - cur > max) {
+    const limit = Math.min(end, cur + max);
+    let cut = -1;
+    const nl = text.lastIndexOf("\n", limit - 1);
+    if (nl > cur + Math.floor(target / 2)) cut = nl + 1;
+    else cut = cur + target;
+    if (cut > cur && cut < end) {
+      const cc = text.charCodeAt(cut - 1);
+      if (cc >= 0xD800 && cc <= 0xDBFF) cut--;
+    }
+    if (cut <= cur) cut = Math.min(end, cur + max);
+    pieces.push([cur, cut]);
+    cur = cut;
+  }
+  if (end > cur) pieces.push([cur, end]);
+  return pieces;
+}
+
+function splitTextIntoParagraphBlocks(text, target, max) {
+  if (!text) return [[0, 0]];
+  if (text.length <= max) return [[0, text.length]];
+  const starts = [0];
+  const re = /\n{2,}/g;
+  let m;
+  while ((m = re.exec(text))) starts.push(m.index + m[0].length);
+  starts.push(text.length);
+  const pieces = [];
+  for (let i = 0; i < starts.length - 1; i++) {
+    const a = starts[i], b = starts[i + 1];
+    if (b <= a) continue;
+    if (b - a > max) {
+      for (const p of splitOversizedText(text, a, b, target, max)) pieces.push(p);
+    } else pieces.push([a, b]);
+  }
+  const groups = [];
+  let gs = -1, ge = -1;
+  for (const [a, b] of pieces) {
+    if (gs < 0) { gs = a; ge = b; continue; }
+    const curLen = ge - gs, nextLen = b - gs;
+    if (nextLen <= max && curLen < target) ge = b;
+    else { groups.push([gs, ge]); gs = a; ge = b; }
+  }
+  if (gs >= 0) groups.push([gs, ge]);
+  return groups;
+}
+
+function trimSectionEdges(raw) {
+  const leadM = raw.match(/^(?:\r?\n)+/);
+  const lead = leadM ? leadM[0].length : 0;
+  const rest = raw.slice(lead);
+  const tailM = rest.match(/(?:\r?\n)+$/);
+  const tail = tailM ? tailM[0].length : 0;
+  return { lead, tail, display: rest.slice(0, rest.length - tail) };
+}
+
+function makeSection(full, start, end, title) {
+  const raw = full.slice(start, end);
+  const edges = trimSectionEdges(raw);
+  return {
+    start,
+    end,
+    lead: edges.lead,
+    tail: edges.tail,
+    display: edges.display,
+    title,
+    lineStart: sectionLineNumberAt(full, start),
+    lineEnd: sectionLineNumberAt(full, Math.max(start, end - 1))
+  };
+}
+
+function scanHeadings(full) {
+  const out = [];
+  const lines = full.split("\n");
+  let pos = 0, fenceChar = "", fenceLen = 0;
+  for (const line of lines) {
+    const lineStart = pos;
+    pos += line.length + 1;
+    const fm = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (fm) {
+      const ch = fm[1][0], ln = fm[1].length;
+      if (!fenceChar) { fenceChar = ch; fenceLen = ln; }
+      else if (ch === fenceChar && ln >= fenceLen) { fenceChar = ""; fenceLen = 0; }
+      continue;
+    }
+    if (fenceChar) continue;
+    const hm = line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
+    if (!hm) continue;
+    out.push({ start: lineStart, level: hm[1].length, title: hm[2].trim(), raw: line });
+  }
+  return out;
+}
+
+function isEpisodeHeading(title) {
+  return EPISODE_RE.test(String(title || "").replace(/[*_`~]/g, "").trim());
+}
+
+function firstSnippet(full, start, end) {
+  const seg = full.slice(start, end);
+  const line = (seg.split("\n").find((l) => l.trim()) || "").trim();
+  return line.replace(/^#{1,6}\s+/, "").replace(/[*_`~]/g, "").slice(0, 36);
+}
+
+function titleForRange(full, start, end, headings) {
+  const h = headings.find((x) => x.start >= start && x.start < end);
+  if (h) return h.title;
+  return firstSnippet(full, start, end) || "第X页";
+}
+
+function singleState(full) {
+  return {
+    enabled: false,
+    full,
+    index: 0,
+    mode: "single",
+    sections: [{
+      start: 0, end: full.length, lead: 0, tail: 0, display: full,
+      title: "整篇", lineStart: 1, lineEnd: sectionLineNumberAt(full, Math.max(0, full.length - 1))
+    }]
+  };
+}
+
+function collectCandidates(full) {
+  const strong = [], weak = [];
+  const lines = full.split("\n");
+  let pos = 0, fenceChar = "", fenceLen = 0;
+  for (const line of lines) {
+    const lineStart = pos;
+    pos += line.length + 1;
+    const fm = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (fm) {
+      if (!fenceChar) { weak.push(lineStart); fenceChar = fm[1][0]; fenceLen = fm[1].length; }
+      else if (fm[1][0] === fenceChar && fm[1].length >= fenceLen) { fenceChar = ""; fenceLen = 0; }
+      continue;
+    }
+    if (fenceChar) continue;
+    weak.push(lineStart);
+    if (!line.trim()) strong.push(lineStart);
+  }
+  for (const h of scanHeadings(full)) strong.push(h.start);
+  const uniqSort = (arr) => Array.from(new Set(arr)).sort((a, b) => a - b);
+  return { strong: uniqSort(strong), weak: uniqSort(weak) };
+}
+
+function lastInRange(arr, lo, hi) {
+  let best = -1;
+  for (const x of arr) {
+    if (x > hi) break;
+    if (x >= lo) best = x;
+  }
+  return best;
+}
+
+function pickBudgetCut(full, start, cand) {
+  const limit = Math.min(full.length, start + SECTION_MAX_CHARS);
+  const targetCut = start + SECTION_TARGET_CHARS;
+  const minCut = start + SECTION_MIN_CHARS;
+  // Prefer a natural boundary at/after the soft target, then a strong boundary above the minimum.
+  let cut = lastInRange(cand.strong, targetCut, limit);
+  if (cut <= start) cut = lastInRange(cand.strong, minCut, limit);
+  if (cut <= start) cut = lastInRange(cand.weak, minCut, limit);
+  if (cut <= start) cut = lastInRange(cand.weak, start + 1, limit);
+  if (cut <= start) {
+    cut = limit;
+    if (cut < full.length) {
+      const cc = full.charCodeAt(cut - 1);
+      if (cc >= 0xD800 && cc <= 0xDBFF) cut--;
+    }
+  }
+  return cut;
+}
+
+function buildBudgetRanges(full, headings) {
+  const cand = collectCandidates(full);
+  const ranges = [];
+  let start = 0;
+  while (start < full.length) {
+    if (full.length - start <= SECTION_MAX_CHARS) { ranges.push({ start, end: full.length }); break; }
+    let cut = pickBudgetCut(full, start, cand);
+    if (cut <= start) cut = Math.min(full.length, start + SECTION_MAX_CHARS);
+    ranges.push({ start, end: cut });
+    start = cut;
+  }
+  // Rebalance a short final page by borrowing/merging from its predecessor when possible.
+  while (ranges.length > 1) {
+    const last = ranges[ranges.length - 1], prev = ranges[ranges.length - 2];
+    const lastLen = last.end - last.start;
+    if (lastLen >= SECTION_MIN_CHARS) break;
+    const prevLen = prev.end - prev.start;
+    if (prevLen + lastLen <= SECTION_MAX_CHARS) {
+      prev.end = last.end;
+      ranges.pop();
+      continue;
+    }
+    // Balance the final two pages around the midpoint; allow both to dip below the soft minimum.
+    const totalLen = prevLen + lastLen;
+    const midpoint = prev.start + Math.floor(totalLen / 2);
+    let best = -1, bestDist = Infinity;
+    const minOne = Math.max(1500, Math.floor(totalLen * 0.3));
+    for (const c of cand.strong.concat(cand.weak)) {
+      if (c <= prev.start + minOne || c >= last.end - minOne) continue;
+      const dist = Math.abs(c - midpoint);
+      if (dist < bestDist) { best = c; bestDist = dist; }
+    }
+    if (best <= 0) break;
+    prev.end = best;
+    last.start = best;
+    break;
+  }
+  return ranges;
+}
+
+function buildSectionState(content, filePath, preferredIndex) {
+  const full = String(content ?? "");
+  if (full.length <= SECTION_ENTER_CHARS) return singleState(full);
+  const headings = scanHeadings(full);
+  const episodes = headings.filter((h) => isEpisodeHeading(h.title));
+  let sections = [];
+  let mode = "single";
+  if (episodes.length) {
+    mode = "episode";
+    const eps = episodes.map((h, i) => ({
+      start: h.start,
+      end: i + 1 < episodes.length ? episodes[i + 1].start : full.length,
+      title: h.title
+    }));
+    const preEnd = eps[0].start;
+    if (preEnd > 0 && full.slice(0, preEnd).trim()) {
+      const preLen = preEnd;
+      const firstLen = eps[0].end - eps[0].start;
+      if (preLen + firstLen <= SECTION_MAX_CHARS) {
+        sections.push(makeSection(full, 0, eps[0].end, eps[0].title));
+        eps.shift();
+      } else {
+        const chunks = splitTextIntoParagraphBlocks(full.slice(0, preEnd), SECTION_TARGET_CHARS, SECTION_MAX_CHARS);
+        for (let k = 0; k < chunks.length; k++) {
+          const [a, b] = chunks[k];
+          if (b <= a) continue;
+          sections.push(makeSection(full, a, b, k === 0 ? "卷首" : "卷首（续）"));
+        }
+      }
+    }
+    for (const ep of eps) {
+      const len = ep.end - ep.start;
+      if (len <= SECTION_MAX_CHARS) {
+        sections.push(makeSection(full, ep.start, ep.end, ep.title));
+      } else {
+        const chunks = splitTextIntoParagraphBlocks(full.slice(ep.start, ep.end), SECTION_TARGET_CHARS, SECTION_MAX_CHARS);
+        for (let k = 0; k < chunks.length; k++) {
+          const [a, b] = chunks[k];
+          if (b <= a) continue;
+          sections.push(makeSection(full, ep.start + a, ep.start + b, k === 0 ? ep.title : ep.title + "（续）"));
+        }
+      }
+    }
+  } else if (full.length <= SECTION_ENTER_CHARS) {
+    return singleState(full);
+  } else {
+    mode = "budget";
+    const ranges = buildBudgetRanges(full, headings);
+    sections = ranges.map((r, i) => makeSection(full, r.start, r.end, titleForRange(full, r.start, r.end, headings) || `第${i + 1}页`));
+  }
+  if (!sections.length || (sections.length === 1 && !episodes.length)) return singleState(full);
+  if (sections.length === 1) return singleState(full);
+  let idx = 0;
+  if (typeof preferredIndex === "number" && isFinite(preferredIndex)) idx = preferredIndex;
+  else {
+    try {
+      const v = parseInt(localStorage.getItem(SECTION_INDEX_PREFIX + filePath) || "0", 10);
+      if (isFinite(v)) idx = v;
+    } catch {}
+  }
+  if (idx < 0) idx = 0;
+  if (idx >= sections.length) idx = sections.length - 1;
+  return { enabled: true, full, index: idx, mode, sections };
+}
+
+function spliceSectionDisplay(full, sections, idx, newDisplay) {
+  const sec = sections[idx];
+  if (!sec) return full;
+  const coreStart = sec.start + sec.lead;
+  const coreEnd = sec.end - sec.tail;
+  const nextFull = full.slice(0, coreStart) + newDisplay + full.slice(coreEnd);
+  const delta = newDisplay.length - (coreEnd - coreStart);
+  sec.display = newDisplay;
+  sec.end = sec.start + sec.lead + newDisplay.length + sec.tail;
+  for (let j = idx + 1; j < sections.length; j++) {
+    sections[j].start += delta;
+    sections[j].end += delta;
+  }
+  return nextFull;
+}
+
+function rememberSectionIndex(filePath, idx) {
+  try { localStorage.setItem(SECTION_INDEX_PREFIX + filePath, String(idx)); } catch {}
+}
+
 function WoodyEditor(props: { filePath: string }): React.ReactElement {
   // 统一正斜杠(宿主 resolve 返回 Windows 反斜杠;内部与草稿键都以正斜杠为准)
   const filePath: string = String(props.filePath || '').replaceAll('\\', '/')
@@ -715,6 +1037,50 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
   const fbTimerRef = useRef<number>(0)
   const baseContentRef = useRef('')                        // 磁盘内容基准(草稿冲突检测)
   const darkRef = useRef(false)
+  const hanTimerRef = useRef<number>(0)
+  /* perf-patch D(2026-11-25): 大文件降级——超过 10K 字符的文件关闭行号栏与引用高亮。 */
+  const LARGE_FILE_THRESHOLD = 10240
+  const isLargeFile = (content: string): boolean => (content || '').length > LARGE_FILE_THRESHOLD
+  const largeRef = useRef(false)
+  const viewingTSRef = useRef('')
+  viewingTSRef.current = viewingTS
+  /* section-edit / page-edit v2(2026-12-15): full 是完整文档, sections 是按原文精确偏移切出的页;
+   * Vditor 只加载当前页, 保存/草稿/版本仍以 full 整份为单位。 */
+  const sectionStateRef = useRef<any>({ enabled: false, full: '', index: 0, mode: 'single', sections: [] })
+  const [sectionInfo, setSectionInfo] = useState<any>({ enabled: false, index: 0, count: 1, mode: 'single', title: '整篇', localHan: 0, labels: [] })
+  /* page helpers: 自动翻页/滚动记忆/全篇大纲 */
+  const pageScrollRef = useRef<Map<number, number>>(new Map())
+  const pageSwitchingRef = useRef(false)
+  const composingRef = useRef(false)
+  const pageScrollCleanupRef = useRef<(() => void) | null>(null)
+  const pageWheelAccumRef = useRef(0)
+  const pageWheelLastRef = useRef(0)
+  const pageTouchStartRef = useRef(0)
+  const outlineEntriesRef = useRef<any[]>([])
+  const outlineShowRef = useRef(false)
+
+  const applySectionInfo = (st: any, onlyLocal = false): void => {
+    const cur = st.sections[st.index] || { display: '', title: '' }
+    if (onlyLocal) {
+      setSectionInfo((prev: any) => prev.enabled ? {
+        ...prev,
+        index: st.index,
+        mode: st.mode || 'single',
+        title: cur.title || '',
+        localHan: hanCount(cur.display || ''),
+      } : prev)
+      return
+    }
+    setSectionInfo({
+      enabled: st.enabled,
+      index: st.index,
+      count: st.sections.length,
+      mode: st.mode || 'single',
+      title: cur.title || '',
+      localHan: hanCount(cur.display || ''),
+      labels: st.sections.map((x: any, i: number) => `${i + 1}. ${x.title || ('第' + (i + 1) + '页')}`),
+    })
+  }
 
   const flash = (msg: string, err = false): void => {
     setFeedback({ msg, err })
@@ -739,18 +1105,23 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
     } catch {}
   }
   const toggleOutline = (): void => {
-    setOutlineShow((v) => { applyOutlineDisplay(!v); return !v })
+    setOutlineShow((v) => {
+      outlineShowRef.current = !v
+      applyOutlineDisplay(!v)
+      return !v
+    })
   }
   /** 全屏联动(原版方案):监听 .vditor 的 class,进全屏默认显示大纲、退全屏默认收起 */
   const bindFullscreenWatcher = (): void => {
     try {
-      const vd = boxRef.current?.querySelector('.vditor')
-      if (!vd || (vd as any).__fsBound) return
+      const vd: any = boxRef.current && boxRef.current.classList.contains('vditor') ? boxRef.current : boxRef.current?.querySelector('.vditor')
+      if (!vd || vd.__fsBound) return
       ;(vd as any).__fsBound = true
       const obs = new MutationObserver(() => {
         const fs = vd.classList.contains('vditor--fullscreen')
         setIsFullscreen(fs)
         setOutlineShow((prev) => {
+          outlineShowRef.current = fs
           if (fs !== prev) applyOutlineDisplay(fs)
           return fs
         })
@@ -765,6 +1136,7 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
     if (isFullscreen || !outlineShow) return
     if (t.closest('.vditor-outline') || t.closest('.wed-outline-tab')) return
     setOutlineShow(false)
+    outlineShowRef.current = false
     applyOutlineDisplay(false)
   }
 
@@ -806,53 +1178,384 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
   const applyHighlights = paintCiteMarks
 
   const scheduleReapply = (): void => {
+    /* perf-patch D: 大文件跳过引用高亮重绘 */
+    if (largeRef.current) return
     window.clearTimeout(reapplyTimerRef.current)
     reapplyTimerRef.current = window.setTimeout(applyHighlights, 150)
   }
 
   /** 装载内容(当前文档):干净起点 + 恢复可编辑(原版只读死锁教训)。
-   *  保持阅读位置:重新装载会把视图拉回顶部,读长文本时很伤(2026-10-11 用户反馈);
-   *  全新打开时位置为 0,恢复无感。 */
-  const loadContent = (content: string): void => {
+   *  分页编辑 v2: 只把当前页 display 交给 Vditor; sectionStateRef.full 保存整份文档。
+   *  保持阅读位置(原版 2026-10-11 修复)。 */
+  const loadContent = (content: string, opts: { index?: number } = {}): void => {
     const vd = vdRef.current
     if (!vd) return
     let keep = -1
     try { const el = vd.vditor?.wysiwyg?.element; if (el) keep = el.scrollTop } catch {}
-    // 跨重建恢复:编辑器若被外部触发重挂载(如文件监听重载),按记忆的位置原地恢复
     const remembered = lastScrollByPath.get(filePath)
     if (remembered !== undefined && remembered > keep) keep = remembered
+    const preferredIndex = opts.index !== undefined ? opts.index : undefined
+    const st = buildSectionState(content, filePath, preferredIndex)
+    sectionStateRef.current = st
+    try { pageScrollRef.current.clear() } catch {}
+    const sectionText = st.enabled ? (st.sections[st.index]?.display ?? '') : content
     loadingRef.current = true
-    lastSetMdRef.current = content
-    vd.setValue(content)
+    lastSetMdRef.current = sectionText
+    largeRef.current = st.enabled || isLargeFile(content)
+    vd.setValue(sectionText)
+    if (largeRef.current) {
+      try { gutterApiRef.current?.teardown() } catch {}
+    }
     setDirty(false)
-    setHan(hanCount(content))
+    setHan(hanCount(st.full))
+    applySectionInfo(st, false)
+    refreshGlobalOutline()
+    if (st.enabled) {
+      try { rememberSectionIndex(filePath, st.index) } catch {}
+      keep = -1
+    }
     window.setTimeout(() => {
       loadingRef.current = false
       if (keep > 0) { try { const el = vd.vditor?.wysiwyg?.element; if (el) el.scrollTop = keep } catch {} }
     }, 0)
     scheduleReapply()
-    scheduleGutterRebuild()   // 干净态 → 重建块↔行映射与行号栏
-    clearTicks()              // 新装载的内容与旧勾选无关
+    scheduleGutterRebuild()
+    clearTicks()
   }
 
   /** 输入处理(双通道共用):置脏 + 草稿定时。
-   *  勾选只属于「已保存内容」:从干净态打出第一个字起,行号勾选即作废(用户拍板的防漂移语义) */
+   *  分页编辑 v2: value 是当前页 display 文本; 先按精确偏移回写完整文档,
+   *  之后的保存/草稿/字数都基于 sectionStateRef.full。 */
   const onInputValue = (value: string): void => {
     if (loadingRef.current || value === lastSetMdRef.current) return
     lastSetMdRef.current = value
+    const st = sectionStateRef.current
+    if (st.enabled) {
+      st.full = spliceSectionDisplay(st.full, st.sections, st.index, value)
+    } else {
+      st.full = value
+      if (st.sections[0]) {
+        st.sections[0].display = value
+        st.sections[0].end = value.length
+      }
+    }
     if (!dirty) clearTicks()
     setDirty(true)
-    setHan(hanCount(value))
-    // 草稿:输入停 2s 自动存(不写盘、不生成版本——正式保存才落盘+快照)
+    /* 大文件判定走完整文档; 多页模式始终不开行号栏/引用高亮 */
+    const nowLarge = st.enabled || isLargeFile(st.full)
+    if (nowLarge !== largeRef.current) {
+      largeRef.current = nowLarge
+      if (nowLarge) { try { gutterApiRef.current?.teardown() } catch {} }
+      else scheduleGutterRebuild()
+    }
+    /* perf-patch B(2026-11-19): 字数统计防抖 250ms */
+    window.clearTimeout(hanTimerRef.current)
+    hanTimerRef.current = window.setTimeout(() => {
+      setHan(hanCount(st.full))
+      if (st.enabled) applySectionInfo(st, true)
+    }, 250)
     window.clearTimeout(draftTimerRef.current)
     draftTimerRef.current = window.setTimeout(() => {
       try {
         localStorage.setItem(draftKey(filePath), JSON.stringify({
-          content: value, savedAt: Date.now(), baseContent: baseContentRef.current,
+          content: st.full, savedAt: Date.now(), baseContent: baseContentRef.current,
+          sectionIndex: st.index,
         }))
       } catch {}
     }, 2000)
   }
+
+  /** section-edit: 取当前节最新文本并同步回完整文档, 返回整份内容。 */
+  const syncEditorToFull = (): string => {
+    const vd = vdRef.current;
+    if (vd && phase === "ready") {
+      const latest = vd.getValue();
+      if (latest !== lastSetMdRef.current) onInputValue(latest);
+    }
+    return sectionStateRef.current.full || "";
+  };
+  /** page-edit v2: 翻页(先收回当前页; 有未保存修改则先自动保存到磁盘; 记住每页 scrollTop)。 */
+  const switchSection = async (targetIdx: number, opts: any = {}): Promise<boolean> => {
+    const st = sectionStateRef.current;
+    if (!st.enabled || !Array.isArray(st.sections) || targetIdx < 0 || targetIdx >= st.sections.length || targetIdx === st.index) return false;
+    const vd = vdRef.current;
+    if (!vd) return false;
+    if (pageSwitchingRef.current) return false;
+    const viewingNow = Boolean(viewingTS);
+    let latest = lastSetMdRef.current;
+    try { latest = vd.getValue(); } catch {}
+    const hadChanges = dirty || latest !== lastSetMdRef.current;
+    if (!viewingNow && latest !== lastSetMdRef.current) onInputValue(latest);
+    let didAutoSave = false;
+    if (!viewingNow && hadChanges) {
+      pageSwitchingRef.current = true;
+      let savedOk = false;
+      let saveError = null;
+      try {
+        /* 翻页前自动保存当前页所在整份文档。若保存期间又有新输入，再补存一次，直到取到稳定内容。 */
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (latest !== lastSetMdRef.current) onInputValue(latest);
+          const fullToSave = st.full;
+          const displaySnapshot = latest;
+          const d = await apiPost("/api/woody/files/save", {
+            path: filePath,
+            content: fullToSave
+          });
+          baseContentRef.current = fullToSave;
+          setVersionCount(Number(d.versionCount) || 0);
+          let nowDisplay = displaySnapshot;
+          try { nowDisplay = vd.getValue(); } catch {}
+          if (nowDisplay !== displaySnapshot) {
+            latest = nowDisplay;
+            continue;
+          }
+          lastSetMdRef.current = displaySnapshot;
+          setDirty(false);
+          clearDraft(filePath);
+          setDraft(null);
+          didAutoSave = true;
+          savedOk = true;
+          break;
+        }
+      } catch (e) {
+        saveError = e;
+      }
+      if (!savedOk) {
+        pageSwitchingRef.current = false;
+        /* 保存失败也不能丢字: 先把最新全文写入本地草稿，停在当前页。 */
+        try {
+          localStorage.setItem(draftKey(filePath), JSON.stringify({
+            content: st.full,
+            savedAt: Date.now(),
+            baseContent: baseContentRef.current,
+            sectionIndex: st.index
+          }));
+        } catch {}
+        flash(saveError ? "自动保存失败，未翻页：" + String(saveError?.message ?? saveError) : "内容还在变化，自动保存未完成，已停在当前页", true);
+        return false;
+      }
+    }
+    try {
+      const el0 = vd.vditor?.wysiwyg?.element;
+      if (el0) pageScrollRef.current.set(st.index, el0.scrollTop);
+    } catch {}
+    st.index = targetIdx;
+    const display = st.sections[targetIdx]?.display ?? "";
+    lastSetMdRef.current = display;
+    loadingRef.current = true;
+    pageSwitchingRef.current = true;
+    window.setTimeout(() => { loadingRef.current = false; }, 0);
+    window.setTimeout(() => { pageSwitchingRef.current = false; }, 260);
+    vd.setValue(display);
+    largeRef.current = true;
+    try { gutterApiRef.current?.teardown(); } catch {}
+    try { rememberSectionIndex(filePath, targetIdx); } catch {}
+    applySectionInfo(st, false);
+    updateOutlineCurrent();
+    setHan(hanCount(st.full));
+    const targetScroll = typeof opts.scrollTop === "number" ? opts.scrollTop : (pageScrollRef.current.get(targetIdx) ?? 0);
+    const applyScroll = () => {
+      try {
+        const el = vd.vditor?.wysiwyg?.element;
+        if (el) el.scrollTop = targetScroll;
+      } catch {}
+    };
+    applyScroll();
+    window.setTimeout(applyScroll, 0);
+    try { window.requestAnimationFrame(applyScroll); } catch {}
+    if (viewingNow) setEditable(false);
+    if (!viewingNow && hadChanges && !didAutoSave) {
+      try {
+        localStorage.setItem(draftKey(filePath), JSON.stringify({
+          content: st.full,
+          savedAt: Date.now(),
+          baseContent: baseContentRef.current,
+          sectionIndex: targetIdx
+        }));
+      } catch {}
+    }
+    if (didAutoSave) flash(opts.silent ? "✓ 已自动保存" : `✓ 已自动保存 · 已切到第 ${targetIdx + 1} / ${st.sections.length} 页：${st.sections[targetIdx]?.title || ""}`);
+    else if (!opts.silent) flash(`已切到第 ${targetIdx + 1} / ${st.sections.length} 页：${st.sections[targetIdx]?.title || ""}`);
+    return true;
+  };
+  const switchSectionRef = useRef<any>(null);
+  switchSectionRef.current = switchSection;
+  /** 点击全篇大纲: 跳转到标题所在页，再滚到该标题。 */
+  const scrollToHeading = (h: any): void => {
+    try {
+      const el = vdRef.current?.vditor?.wysiwyg?.element;
+      if (!el || !h) return;
+      const nodes = Array.from(el.querySelectorAll("h1,h2,h3,h4,h5,h6"));
+      const norm = (s) => String(s || "").replace(/[*_`~]/g, "").replace(/\s+/g, " ").trim();
+      let target = nodes[h.pageHeadingIndex] || null;
+      if (!target || norm(target.textContent) !== norm(h.title)) {
+        target = nodes.find((n) => norm(n.textContent) === norm(h.title)) || null;
+      }
+      if (!target) return;
+      const top = target.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - 8;
+      el.scrollTop = Math.max(0, top);
+      pageScrollRef.current.set(sectionStateRef.current.index, el.scrollTop);
+    } catch {}
+  };
+  /** 仅更新大纲当前项, 不重建列表(避免点击远处标题后大纲滚动位置跳回顶部)。 */
+  const updateOutlineCurrent = (): void => {
+    try {
+      const st = sectionStateRef.current;
+      const dom = boxRef.current;
+      if (!dom) return;
+      outlineEntriesRef.current.forEach((h, i) => {
+        const sp = dom.querySelector(`.vditor-outline [data-target-id="woody-global-outline-${i}"]`);
+        if (sp) sp.classList.toggle("vditor-outline__item--current", h.page === st.index);
+      });
+    } catch {}
+  };
+  const jumpToHeading = (idx: number): void => {
+    const h = outlineEntriesRef.current[idx];
+    if (!h) return;
+    const st = sectionStateRef.current;
+    if (h.page !== st.index) {
+      Promise.resolve(switchSectionRef.current?.(h.page, { silent: true, scrollTop: 0 })).then((ok) => {
+        if (ok) window.setTimeout(() => scrollToHeading(h), 80);
+      });
+    } else scrollToHeading(h);
+  };
+  /** 全篇大纲(非当前页局部): 保持原版 outline 面板样式，内容来自整份文档。 */
+  const refreshGlobalOutline = (): void => {
+    try {
+      const st = sectionStateRef.current;
+      const entries = st.full ? scanHeadings(st.full) : [];
+      const pageCounts = new Map();
+      for (const h of entries) {
+        let pi = 0;
+        for (let i = 0; i < st.sections.length; i++) {
+          const s = st.sections[i];
+          if (h.start >= s.start && h.start < s.end) { pi = i; break; }
+        }
+        h.page = pi;
+        h.pageHeadingIndex = pageCounts.get(pi) || 0;
+        pageCounts.set(pi, (pageCounts.get(pi) || 0) + 1);
+      }
+      outlineEntriesRef.current = entries;
+      const vdDom = boxRef.current; // Vditor 会把挂载元素本身加上 .vditor class
+      if (!vdDom) return;
+      /* Vditor 的 outline 元素在 .vditor-content 内(不是 .vditor 直接子节点); 它即使 outline.enable=false 也常已存在。 */
+      let outline = vdDom.querySelector(".vditor-outline");
+      let created = false;
+      if (!outline) {
+        if (!entries.length) return;
+        outline = document.createElement("div");
+        outline.className = "vditor-outline";
+        const title = document.createElement("div");
+        title.className = "vditor-outline__title";
+        title.textContent = "目录";
+        const content = document.createElement("div");
+        content.className = "vditor-outline__content";
+        content.appendChild(document.createElement("ul"));
+        outline.appendChild(title);
+        outline.appendChild(content);
+        (vdDom.querySelector(".vditor-content") || vdDom).appendChild(outline);
+        created = true;
+      }
+      outline.style.display = "block";
+      let contentBox = outline.querySelector(".vditor-outline__content");
+      if (!contentBox) {
+        contentBox = document.createElement("div");
+        contentBox.className = "vditor-outline__content";
+        outline.appendChild(contentBox);
+      }
+      let ul = contentBox.querySelector("ul");
+      if (!ul) {
+        ul = document.createElement("ul");
+        contentBox.appendChild(ul);
+      }
+      ul.textContent = "";
+      entries.forEach((h, i) => {
+        const li = document.createElement("li");
+        const span = document.createElement("span");
+        span.setAttribute("data-target-id", "woody-global-outline-" + i);
+        span.textContent = h.title;
+        span.style.paddingLeft = (10 + Math.max(0, h.level - 1) * 12) + "px";
+        if (h.page === st.index) span.classList.add("vditor-outline__item--current");
+        span.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          jumpToHeading(i);
+        });
+        li.appendChild(span);
+        ul.appendChild(li);
+      });
+      if (created) outline.classList.toggle("woody-outline-hide", !outlineShowRef.current);
+    } catch {}
+  };
+  /** 下滑到页底继续滚 = 下一页; 上滑到页首继续滚 = 上一页(恢复该页上次滚动位置)。 */
+  const attachPageScrollWatcher = (vd: any): void => {
+    try {
+      if (pageScrollCleanupRef.current) { pageScrollCleanupRef.current(); pageScrollCleanupRef.current = null; }
+      const el = vd?.vditor?.wysiwyg?.element;
+      if (!el) return;
+      const reset = () => { pageWheelAccumRef.current = 0; };
+      const wheel = (ev) => {
+        const st = sectionStateRef.current;
+        if (!st.enabled || composingRef.current || pageSwitchingRef.current || viewingTSRef.current) return;
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && !sel.isCollapsed) return;
+        const now = Date.now();
+        if (now - pageWheelLastRef.current > 400) pageWheelAccumRef.current = 0;
+        pageWheelLastRef.current = now;
+        const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+        const atTop = el.scrollTop <= 1;
+        if (ev.deltaY > 0 && atBottom && st.index < st.sections.length - 1) {
+          ev.preventDefault();
+          pageWheelAccumRef.current += ev.deltaY;
+          if (pageWheelAccumRef.current >= 100) {
+            pageWheelAccumRef.current = 0;
+            switchSectionRef.current(st.index + 1, { silent: true });
+          }
+        } else if (ev.deltaY < 0 && atTop && st.index > 0) {
+          ev.preventDefault();
+          pageWheelAccumRef.current += -ev.deltaY;
+          if (pageWheelAccumRef.current >= 100) {
+            pageWheelAccumRef.current = 0;
+            switchSectionRef.current(st.index - 1, { silent: true });
+          }
+        } else reset();
+      };
+      const touchStart = (ev) => {
+        if (ev.touches.length === 1) pageTouchStartRef.current = ev.touches[0].clientY;
+        reset();
+      };
+      const touchMove = (ev) => {
+        const st = sectionStateRef.current;
+        if (!st.enabled || composingRef.current || pageSwitchingRef.current || viewingTSRef.current || ev.touches.length !== 1) return;
+        const dy = pageTouchStartRef.current - ev.touches[0].clientY;
+        const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+        const atTop = el.scrollTop <= 1;
+        if (dy > 60 && atBottom && st.index < st.sections.length - 1) {
+          ev.preventDefault();
+          pageTouchStartRef.current = ev.touches[0].clientY;
+          switchSectionRef.current(st.index + 1, { silent: true });
+        } else if (dy < -60 && atTop && st.index > 0) {
+          ev.preventDefault();
+          pageTouchStartRef.current = ev.touches[0].clientY;
+          switchSectionRef.current(st.index - 1, { silent: true });
+        }
+      };
+      const compStart = () => { composingRef.current = true; };
+      const compEnd = () => { composingRef.current = false; };
+      el.addEventListener("wheel", wheel, { passive: false });
+      el.addEventListener("touchstart", touchStart, { passive: true });
+      el.addEventListener("touchmove", touchMove, { passive: false });
+      el.addEventListener("compositionstart", compStart);
+      el.addEventListener("compositionend", compEnd);
+      pageScrollCleanupRef.current = () => {
+        el.removeEventListener("wheel", wheel);
+        el.removeEventListener("touchstart", touchStart);
+        el.removeEventListener("touchmove", touchMove);
+        el.removeEventListener("compositionstart", compStart);
+        el.removeEventListener("compositionend", compEnd);
+      };
+    } catch {}
+  };
 
   /** 正式保存(Ctrl+S / 保存按钮):强制同步最新值(Vditor 回调防抖教训) */
   const doSave = async (): Promise<void> => {
@@ -860,21 +1563,24 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
     if (!vd) return
     if (viewingTS) { await doRestore(viewingTS); return }
     const latest = vd.getValue()
-    if (latest !== lastSetMdRef.current) onInputValue(latest)
-    if (!dirty) { flash('没有需要保存的修改'); return }
+    const changedNow = latest !== lastSetMdRef.current
+    if (changedNow) onInputValue(latest)
+    const full = sectionStateRef.current.full || latest
+    if (!dirty && !changedNow) { flash('没有需要保存的修改'); return }
     try {
       // 保持阅读位置:保存流程中的重建/重排不应把视图拉回第一行(2026-10-11 用户反馈)
       const scrollEl = (): HTMLElement | null => { try { return vdRef.current?.vditor?.wysiwyg?.element ?? null } catch { return null } }
       const keep = scrollEl()?.scrollTop ?? -1
       const restore = (): void => { const el = scrollEl(); if (el && keep >= 0 && el.scrollTop !== keep) el.scrollTop = keep }
-      const d = await apiPost('/api/woody/files/save', { path: filePath, content: latest })
-      baseContentRef.current = latest
+      const d = await apiPost('/api/woody/files/save', { path: filePath, content: full })
+      baseContentRef.current = full
       lastSetMdRef.current = latest
       setDirty(false)
       setVersionCount(Number(d.versionCount) || 0)
       clearDraft(filePath)
       setDraft(null)
       flash(d.versionSaved ? `✓ 已保存（第 ${d.versionCount} 个版本）` : '✓ 已保存')
+      try { refreshGlobalOutline() } catch {}
       scheduleGutterRebuild()   // 回到干净态 → 行号栏恢复可勾选并重对齐
       // 记录阅读位置:万一外部触发编辑器重建,重挂载后按此原地恢复
       try { if (keep >= 0) lastScrollByPath.set(filePath, keep) } catch {}
@@ -895,7 +1601,8 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
       if (vd && dirty) {
         try {
           localStorage.setItem(draftKey(filePath), JSON.stringify({
-            content: vd.getValue(), savedAt: Date.now(), baseContent: baseContentRef.current,
+            content: syncEditorToFull(), savedAt: Date.now(), baseContent: baseContentRef.current,
+            sectionIndex: sectionStateRef.current.index,
           }))
         } catch {}
       }
@@ -1082,7 +1789,7 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
     try {
       const vd = vdRef.current
       const el: HTMLElement | null = vd?.vditor?.wysiwyg?.element ?? null
-      if (!el || !el.parentElement || viewingTS) { teardownGutter(); return }
+      if (!el || !el.parentElement || viewingTS || largeRef.current) { teardownGutter(); return }
       if (phase !== 'ready') {
         if (gutterRetriesRef.current < 80) {
           gutterRetriesRef.current += 1
@@ -1316,8 +2023,7 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
   // ── 统计(原版 statsData 口径逐字移植) ──
   const openStats = (): void => {
     try {
-      const vd = vdRef.current
-      const t = (vd ? vd.getValue() : lastSetMdRef.current) || ''
+      const t = syncEditorToFull() || ''
       const han = (t.match(/[一-鿿]/g) || []).length
       const punct = (t.match(/[　-〿＀-￯]/g) || []).length
       const digit = (t.match(/[0-9]/g) || []).length
@@ -1356,7 +2062,7 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
     const copyPath = base + '-定稿' + ext
     const copyName = fileNameOf(copyPath)
     try {
-      await apiPost('/api/woody/files/write', { dir: fileDirOf(copyPath), name: copyName, content: vd.getValue() })
+      await apiPost('/api/woody/files/write', { dir: fileDirOf(copyPath), name: copyName, content: syncEditorToFull() })
       flash(`✓ 已创建定稿文件 ${copyName}，请在文件面板打开`)
     } catch (e: any) {
       const msg = String(e?.message ?? e)
@@ -1379,14 +2085,9 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
       const dir = fileDirOf(filePath)
       const name = fileNameOf(filePath).replace(/\.md$/i, '')
       const d = await api('/api/woody/files/read?path=' + encodeURIComponent(`${dir}/.versions/${name}.${v.ts}.md`))
-      loadingRef.current = true
-      lastSetMdRef.current = d.content || ''
-      vdRef.current?.setValue(lastSetMdRef.current)
       setViewingTS(v.ts)
-      setDirty(false)
-      setHan(hanCount(d.content || ''))
+      loadContent(d.content || '')
       setEditable(false)
-      window.setTimeout(() => { loadingRef.current = false }, 0)
     } catch (e: any) { flash('版本内容读取失败：' + String(e?.message ?? e), true) }
   }
 
@@ -1396,7 +2097,9 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
       const d = await api('/api/woody/files/read?path=' + encodeURIComponent(filePath))
       setViewingTS('')
       setEditable(true)
-      loadContent(String(d.content ?? ''))
+      const txt = String(d.content ?? '')
+      baseContentRef.current = txt
+      loadContent(txt)
     } catch (e: any) { flash('读取失败：' + String(e?.message ?? e), true) }
   }
 
@@ -1421,13 +2124,8 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
     const conflict = baseContentRef.current !== draft.baseContent
     setViewingTS('')
     setEditable(true)
-    loadingRef.current = true
-    lastSetMdRef.current = draft.content
-    vdRef.current?.setValue(draft.content)
+    loadContent(draft.content, { index: typeof draft.sectionIndex === 'number' ? draft.sectionIndex : undefined })
     setDirty(true)
-    clearTicks()   // 载入草稿 = 离开「已保存」态,旧勾选作废
-    setHan(hanCount(draft.content))
-    window.setTimeout(() => { loadingRef.current = false }, 0)
     scheduleReapply()
     if (conflict) flash('已载入草稿（注意：文件在草稿之后被修改过，保存将以草稿为准）')
     else flash('已载入草稿')
@@ -1440,7 +2138,8 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
 
   // ── 行号栏生命周期:就绪且非版本查看时建栏;版本查看/未就绪时拆除;dirty 变化重建对齐 ──
   useEffect(() => {
-    if (phase === 'ready' && !viewingTS) scheduleGutterRebuild()
+    /* perf-patch D: 大文件不建行号栏 */
+    if (phase === 'ready' && !viewingTS && !largeRef.current) scheduleGutterRebuild()
     else teardownGutter()
   }, [phase, viewingTS, dirty, filePath])
   // dirty 灰显实时反映(重建是防抖的,这里的类切换是即时的)
@@ -1511,7 +2210,7 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
           counter: { enable: false },
           height: '100%',
           preview: { theme: { path: `${base}/vditor/dist/css/content-theme` } },
-          outline: { enable: true, position: 'left' },
+          outline: { enable: false, position: 'left' },
           toolbar: [
             'undo', 'redo', '|',
             'headings', 'bold', 'italic', 'strike', '|',
@@ -1548,15 +2247,24 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
           esc: () => {},
         })
         vdRef.current = vd
+        window.setTimeout(() => {
+          /* Vditor 的 setValue 会调用内置 outline.render(只渲染当前页); 禁用其重绘, 大纲由 refreshGlobalOutline 按整份文档维护。 */
+          try { if (vd.vditor?.outline) vd.vditor.outline.render = () => {} } catch {}
+          try { attachPageScrollWatcher(vd) } catch {}
+          try { refreshGlobalOutline() } catch {}
+        }, 0)
       } catch (e: any) { setErrMsg(String(e?.message ?? e)); setPhase('error') }
     })()
 
     return () => {
       disposed = true
       window.clearTimeout(draftTimerRef.current)
+      window.clearTimeout(hanTimerRef.current)
       window.clearTimeout(fbTimerRef.current)
       window.clearTimeout(reapplyTimerRef.current)
       window.clearTimeout(gutterTimerRef.current)
+      try { pageScrollCleanupRef.current?.() } catch {}
+      pageScrollCleanupRef.current = null
       try { fsObserverRef.current?.disconnect() } catch {}
       fsObserverRef.current = null
       try { gutterApiRef.current?.teardown() } catch {}
@@ -1576,12 +2284,10 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
     const box = boxRef.current
     if (!box) return
     const onInput = (ev: Event): void => {
-      const t = ev.target as HTMLElement | null
-      if (t && t.closest && t.closest('.vditor-wysiwyg')) {
-        const vd = vdRef.current
-        if (vd) onInputValue(vd.getValue())
-      }
+      /* perf-patch A(2026-11-19): Vditor 的 input 回调(带值)已处理输入,
+       * 这里不再每次按键多跑一次全文 getValue() 序列化——大文件双倍开销是打字卡顿主因之一 */
     }
+
     const onKey = (ev: KeyboardEvent): void => {
       if ((ev.ctrlKey || ev.metaKey) && (ev.key === 's' || ev.key === 'S')) {
         ev.preventDefault()
@@ -1654,6 +2360,21 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
     return () => { obs.disconnect(); window.clearTimeout(timer) }
   }, [])
 
+  /* page-edit v2: 工具栏翻页控件(仅多页时显示) */
+  const pageNav = sectionInfo.enabled && phase === 'ready'
+    ? createElement('span', { className: 'wed-page-nav' },
+        createElement('button', { title: '第一页', disabled: sectionInfo.index <= 0, onClick: () => { void switchSection(0) } }, '⏮'),
+        createElement('button', { title: '上一页', disabled: sectionInfo.index <= 0, onClick: () => { void switchSection(sectionInfo.index - 1) } }, '◀'),
+        createElement('select', {
+          value: String(sectionInfo.index),
+          title: '跳转到指定页',
+          onChange: (ev: any) => { void switchSection(Number(ev.target.value)) },
+        }, (sectionInfo.labels || []).map((label: string, i: number) => createElement('option', { key: i, value: String(i) }, label))),
+        createElement('button', { title: '下一页', disabled: sectionInfo.index >= sectionInfo.count - 1, onClick: () => { void switchSection(sectionInfo.index + 1) } }, '▶'),
+        createElement('button', { title: '最后一页', disabled: sectionInfo.index >= sectionInfo.count - 1, onClick: () => { void switchSection(sectionInfo.count - 1) } }, '⏭'),
+        createElement('span', { className: 'wed-page-indicator' }, `第 ${sectionInfo.index + 1} / ${sectionInfo.count} 页`))
+    : null
+
   // ── 渲染 ──
   if (phase === 'error') {
     return createElement('div', { className: 'wed-fill' },
@@ -1673,6 +2394,7 @@ function WoodyEditor(props: { filePath: string }): React.ReactElement {
       dirty ? createElement('span', { className: 'dirty-dot', title: '有未保存的修改（草稿每 2 秒自动暂存）' }) : null,
       feedback ? createElement('span', { className: 'save-feedback' + (feedback.err ? ' err' : '') }, feedback.msg) : null,
       createElement('span', { className: 'char-count' }, `${han.toLocaleString()} 字`),
+      pageNav,
       // v4:引用按钮回到工具栏原位(2026-10-10 用户要求);入口=先勾选左侧行号,再点此生成
       !viewingTS && phase === 'ready'
         ? createElement('button', {
