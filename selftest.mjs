@@ -28,6 +28,14 @@ for (const d of SCRIPT_DIRS) mkdirSync(join(legacyDir, d), { recursive: true })
 writeFileSync(join(legacyDir, '待定.md'), '# 旧作品\n', 'utf-8')
 mkdirSync(plainWork, { recursive: true })
 for (const d of SCRIPT_DIRS) mkdirSync(join(scriptWork, d), { recursive: true })
+// 额外目录:验证 0.4 工作区多目录守卫(只有通过五目录骨架校验的目录才放行)
+const extraScriptDir = join(testRoot, '额外剧本目录')
+const extraPlainDir = join(testRoot, '额外普通目录')
+for (const d of SCRIPT_DIRS) mkdirSync(join(extraScriptDir, d), { recursive: true })
+mkdirSync(extraPlainDir, { recursive: true })
+// 旧版工作区(只有 w.path,无环境字段):验证 DSH 0.3 兼容回退
+const legacyCompatWork = join(testRoot, '旧格式作品')
+for (const d of SCRIPT_DIRS) mkdirSync(join(legacyCompatWork, d), { recursive: true })
 writeFileSync(join(scriptWork, '剧本', '第10集.md'), '# 第10集\n', 'utf-8')
 writeFileSync(join(scriptWork, '剧本', '第2集.md'), '# 第2集\n', 'utf-8')
 writeFileSync(join(scriptWork, '剧本', '忽略.txt'), 'x', 'utf-8')
@@ -46,36 +54,69 @@ try {
 
   const logs = []
   const registryCalls = []
-  // 统一注册表 mock:预置剧本/普通两个工作区(文件组件判定用),
-  // create/delete/setTitle 反映真实状态(作品组件全链路用)
+  // 统一注册表 mock:
+  // - 主数据用 DSH 0.4 的 defaultEnvironmentId + environments 结构;
+  // - ws-legacy 保留旧版 w.path,验证对 DSH 0.3 的兼容回退。
+  const envRecords = new Map()
+  const asWorkspace = (r) => ({
+    id: r.id,
+    title: r.title,
+    sessionIds: r.sessionIds,
+    defaultEnvironmentId: r.defaultEnvironmentId,
+    path: r.path,
+    setTitle: async (t) => { registryCalls.push('setTitle:' + t); r.title = t },
+  })
   const records = [
-    { id: 'ws-1', path: scriptWork, title: '剧本作品', sessionIds: ['s-script'] },
-    { id: 'ws-2', path: plainWork, title: '普通目录', sessionIds: ['s-plain'] },
+    { id: 'ws-1', title: '剧本作品', sessionIds: ['s-script'], defaultEnvironmentId: 'env-ws-1' },
+    { id: 'ws-2', title: '普通目录', sessionIds: ['s-plain'], defaultEnvironmentId: 'env-ws-2' },
+    { id: 'ws-legacy', path: legacyCompatWork, title: '旧格式作品', sessionIds: ['s-legacy'] },
   ]
+  envRecords.set('env-ws-1', {
+    id: 'env-ws-1',
+    resources: [
+      { kind: 'dir', path: scriptWork },
+      { kind: 'dir', path: extraScriptDir },
+      { kind: 'dir', path: extraPlainDir },
+    ],
+  })
+  envRecords.set('env-ws-2', { id: 'env-ws-2', resources: [{ kind: 'dir', path: plainWork }] })
+  const mainDirOfRecord = (r) => {
+    if (r.defaultEnvironmentId) return envRecords.get(r.defaultEnvironmentId)?.resources?.[0]?.path
+    return r.path
+  }
   const baseCtx = {
     logger: { info: (s) => logs.push('info: ' + s), error: (s) => logs.push('error: ' + s) },
     get: (key) => (key === 'workspaceRegistry' ? {
-      list: () => records.map((r) => ({ ...r })),
+      list: () => records.map(asWorkspace),
       resolveByPath: async (p) => {
         if (!existsSync(p)) return undefined
-        const rec = records.find((r) => r.path.toLowerCase() === String(p).toLowerCase())
+        const rec = records.find((r) => String(mainDirOfRecord(r) ?? '').toLowerCase() === String(p).toLowerCase())
         if (!rec) return undefined
-        return {
-          id: rec.id, path: rec.path, sessionIds: rec.sessionIds,
-          get title() { return rec.title },
-          setTitle: async (t) => { registryCalls.push('setTitle:' + t); rec.title = t },
-        }
+        return asWorkspace(rec)
       },
       create: async (p, t) => {
         registryCalls.push('create:' + p)
-        const rec = { id: 'ws-' + records.length, path: p, title: t ?? p.split('\\').pop() ?? '', sessionIds: [] }
+        const id = 'ws-' + records.length
+        const rec = { id, title: t ?? p.split('\\').pop() ?? '', sessionIds: [], defaultEnvironmentId: 'env-' + id }
         records.push(rec)
-        return rec
+        envRecords.set(rec.defaultEnvironmentId, { id: rec.defaultEnvironmentId, resources: [{ kind: 'dir', path: p }] })
+        return asWorkspace(rec)
       },
       delete: async (id) => {
         registryCalls.push('delete:' + id)
         const i = records.findIndex((r) => r.id === id)
-        if (i >= 0) records.splice(i, 1)
+        if (i >= 0) {
+          const [rec] = records.splice(i, 1)
+          if (rec.defaultEnvironmentId) envRecords.delete(rec.defaultEnvironmentId)
+        }
+      },
+      environments: {
+        get: (id) => envRecords.get(id),
+        mainDirectory: (id) => {
+          const env = envRecords.get(id)
+          if (!env || !env.resources?.length) throw new Error('EnvironmentUnknownError')
+          return env.resources[0].path
+        },
       },
       archiveSession: async () => {},
     } : undefined),
@@ -219,6 +260,10 @@ try {
   d = await r.json()
   if (d.isScriptWorkspace === false) ok('context:未知会话 → false')
   else bad('context 异常(未知):' + JSON.stringify(d))
+  r = await fetch(base + '/api/woody/files/context?sessionId=s-legacy')
+  d = await r.json()
+  if (d.isScriptWorkspace === true && d.workName === '旧格式作品') ok('context:旧版 w.path 工作区 → true(0.3 兼容回退)')
+  else bad('context 异常(旧版 path):' + JSON.stringify(d))
 
   r = await fetch(base + '/api/woody/files/is-script?dir=' + encodeURIComponent(scriptWork))
   d = await r.json()
@@ -232,6 +277,14 @@ try {
   d = await r.json()
   if (d.isScriptWorkspace === false) ok('is-script:普通目录 → false')
   else bad('is-script 异常(普通):' + JSON.stringify(d))
+  r = await fetch(base + '/api/woody/files/is-script?dir=' + encodeURIComponent(extraScriptDir))
+  d = await r.json()
+  if (d.isScriptWorkspace === true) ok('is-script:0.4 多目录工作区的额外剧本目录 → true')
+  else bad('is-script 异常(额外剧本):' + JSON.stringify(d))
+  r = await fetch(base + '/api/woody/files/is-script?dir=' + encodeURIComponent(extraPlainDir))
+  d = await r.json()
+  if (d.isScriptWorkspace === false) ok('is-script:工作区里的额外普通目录 → false')
+  else bad('is-script 异常(额外普通):' + JSON.stringify(d))
 
   r = await fetch(base + '/api/woody/files/list?dir=' + encodeURIComponent(join(scriptWork, '剧本')))
   d = await r.json()
@@ -242,6 +295,15 @@ try {
   r = await fetch(base + '/api/woody/files/list?dir=' + encodeURIComponent(plainWork))
   if (r.status === 403) ok('路径安全:剧本工作区之外被拒(403)')
   else bad('路径安全失效:' + r.status)
+  r = await fetch(base + '/api/woody/files/list?dir=' + encodeURIComponent(extraScriptDir))
+  if (r.status === 200) ok('多目录守卫:额外剧本目录可访问')
+  else bad('多目录守卫异常(额外剧本目录):' + r.status)
+  r = await fetch(base + '/api/woody/files/list?dir=' + encodeURIComponent(extraPlainDir))
+  if (r.status === 403) ok('多目录守卫:额外普通目录仍被拒(403)')
+  else bad('多目录守卫异常(额外普通目录):' + r.status)
+  r = await fetch(base + '/api/woody/files/list?dir=' + encodeURIComponent(legacyCompatWork))
+  if (r.status === 200) ok('0.3 兼容回退:旧 path 工作区文件列表可访问')
+  else bad('0.3 兼容回退异常:' + r.status)
 
   r = await fetch(base + '/api/woody/files/mkdir', {
     method: 'POST', headers: { 'content-type': 'application/json' },

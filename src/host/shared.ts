@@ -7,9 +7,9 @@
 
 import {
   readdirSync, mkdirSync, existsSync, readFileSync, writeFileSync,
-  statSync, appendFileSync, rmSync,
+  statSync, appendFileSync, rmSync, realpathSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { homedir as osHomedir } from 'node:os'
 
 export const BASE_PORT = 43199
@@ -77,6 +77,14 @@ export function normPath(p: unknown): string {
   return String(p || '').toLowerCase().replaceAll('/', '\\').replace(/\\+$/, '')
 }
 
+/** 路径比较键：DSH 0.4 环境里存的是 fs.realpath 后的物理路径，比较前尽量同样规范化 */
+export function pathKey(p: unknown): string {
+  const raw = String(p || '')
+  if (!raw) return ''
+  try { return normPath(realpathSync.native(raw)) } catch {}
+  return normPath(resolve(raw))
+}
+
 /** 自然排序:让「第2集」排在「第10集」之前(原版 naturalSort 等价实现) */
 export function naturalCompare(a: string, b: string): number {
   const re = /(\d+)|(\D+)/g
@@ -101,6 +109,7 @@ export function naturalCompare(a: string, b: string): number {
 export interface WorkspaceLike {
   id?: string
   path?: string
+  defaultEnvironmentId?: string
   title?: string
   sessionIds?: string[]
   setTitle?: (title: string) => Promise<void>
@@ -108,9 +117,42 @@ export interface WorkspaceLike {
 
 /** workspaceRegistry 可选增强:任何异常都不影响核心目录读写 */
 export function makeSafeRegistry(ctx: any) {
+  const getRegistry = (): any => {
+    try { return ctx.get?.('workspaceRegistry') } catch { return undefined }
+  }
+  /** 工作区主目录:DSH 0.4 从默认环境读取;旧版回退 w.path */
+  const workspaceMainDirectory = (w?: WorkspaceLike | null): string => {
+    try {
+      const envId = w?.defaultEnvironmentId
+      const envs = envId ? getRegistry()?.environments : undefined
+      if (envId && envs && typeof envs.mainDirectory === 'function') {
+        const dir = envs.mainDirectory(envId)
+        if (typeof dir === 'string' && dir) return dir
+      }
+    } catch {}
+    return typeof w?.path === 'string' ? w.path : ''
+  }
+  /** 工作区环境里的全部目录资源:用于多目录安全守卫;旧版回退到单一 w.path */
+  const workspaceDirectories = (w?: WorkspaceLike | null): string[] => {
+    try {
+      const envId = w?.defaultEnvironmentId
+      const envs = envId ? getRegistry()?.environments : undefined
+      if (envId && envs && typeof envs.get === 'function') {
+        const env = envs.get(envId)
+        if (env && Array.isArray(env.resources)) {
+          const dirs = env.resources
+            .filter((r: any) => r && r.kind === 'dir' && typeof r.path === 'string' && r.path)
+            .map((r: any) => r.path)
+          if (dirs.length) return dirs
+        }
+      }
+    } catch {}
+    const main = workspaceMainDirectory(w)
+    return main ? [main] : []
+  }
   const safeRegistryList = async (): Promise<WorkspaceLike[]> => {
     try {
-      const reg: any = ctx.get?.('workspaceRegistry')
+      const reg: any = getRegistry()
       if (!reg || typeof reg.list !== 'function') return []
       const r = reg.list()
       if (Array.isArray(r)) return r
@@ -120,14 +162,14 @@ export function makeSafeRegistry(ctx: any) {
   }
   const safeRegistryCall = async (fn: string, ...args: any[]): Promise<any> => {
     try {
-      const reg: any = ctx.get?.('workspaceRegistry')
+      const reg: any = getRegistry()
       if (!reg || typeof reg[fn] !== 'function') return undefined
       const r = reg[fn](...args)
       if (r && typeof r.then === 'function') return await r
       return r
     } catch { return undefined }
   }
-  return { safeRegistryList, safeRegistryCall }
+  return { safeRegistryList, safeRegistryCall, workspaceMainDirectory, workspaceDirectories }
 }
 
 /** 目录是否具备剧本工作区的五目录骨架 */

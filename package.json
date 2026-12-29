@@ -1,7 +1,7 @@
 {
   "name": "dsh-woody-studio",
   "description": "WooDy 剧本工作室：作品管理 + 文件管理 + Markdown 编辑器（版本历史）三合一",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "type": "module",
   "main": "lib/index.js",
   "icon": "./icon.svg",
@@ -30,5 +30,38 @@
     "tsdown": "^0.22.2",
     "typescript": "~5.7.2"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "author": "984049373-cyber",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/984049373-cyber/DSH-woody-studio.git"
+  },
+  "homepage": "https://github.com/984049373-cyber/DSH-woody-studio#readme",
+  "bugs": {
+    "url": "https://github.com/984049373-cyber/DSH-woody-studio/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "screenplay",
+    "markdown-editor",
+    "vditor"
+  ],
+  "engines": {
+    "dsh": ">=0.3.0-rc.2 <0.5.0-0"
+  },
+  "files": [
+    "lib",
+    "assets",
+    "skills",
+    "templates",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "安装说明.md",
+    "一键安装.mjs",
+    "一键卸载.mjs"
+  ]
 }

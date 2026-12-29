@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   SCRIPT_DIRS, bootLog, loadConfig, saveConfig, normPath,
-  makeSafeRegistry, type WorkspaceLike,
+  makeSafeRegistry, pathKey, type WorkspaceLike,
 } from './shared'
 
 const DEFAULT_DATA_ROOT = 'D:\\WooDy-DSH\\作品'
@@ -25,7 +25,7 @@ export interface HostEnv {
 /** 当前数据根(patch/自检传入 > config.json > 默认值);可运行中切换 */
 export function createWorkspaceModule(env: HostEnv) {
   const { ctx, json, readBody } = env
-  const { safeRegistryList, safeRegistryCall } = makeSafeRegistry(ctx)
+  const { safeRegistryList, safeRegistryCall, workspaceMainDirectory } = makeSafeRegistry(ctx)
   let dataRoot = resolve(String(env.input?.dataRoot || '') || (loadConfig() as any).dataRoot || DEFAULT_DATA_ROOT)
   // 用户名:填进新建作品的 AGENTS.md(身份节);输入 > 配置文件 > 空
   let userName = String(env.input?.userName ?? '').trim() || String((loadConfig() as any).userName ?? '').trim()
@@ -62,9 +62,15 @@ export function createWorkspaceModule(env: HostEnv) {
     // 目录与符号链接都算作品(junction 形式的目录 isDirectory() 为 false)
     const dirs = entries.filter((ent) => ent.isDirectory() || ent.isSymbolicLink())
     const workspaces = await safeRegistryList()
+    const mainByKey = new Map<string, WorkspaceLike>()
+    for (const ws of workspaces) {
+      const main = workspaceMainDirectory(ws)
+      const key = pathKey(main)
+      if (key && !mainByKey.has(key)) mainByKey.set(key, ws)
+    }
     const items = dirs.map((ent) => {
       const dir = join(dataRoot, ent.name)
-      const ws = workspaces.find((w) => normPath(w.path) === normPath(dir))
+      const ws = mainByKey.get(pathKey(dir))
       return {
         // 显示名取工作区标题(重命名只改标题 → 目录不动 → 历史会话保留);
         // 未注册的目录回落到目录名
@@ -76,14 +82,15 @@ export function createWorkspaceModule(env: HostEnv) {
       }
     })
     // 孤儿注册:DSH 里还登记着、但目录已经不在了的工作区
-    const known = new Set(items.map((i) => normPath(i.path)))
-    const rootNorm = normPath(dataRoot)
+    const known = new Set(items.map((i) => pathKey(i.path)))
+    const rootKey = pathKey(dataRoot)
     for (const ws of workspaces) {
-      const p = String(ws?.path ?? '')
+      const p = workspaceMainDirectory(ws)
       if (!p) continue
-      const pn = normPath(p)
-      if (pn === rootNorm || !pn.startsWith(rootNorm + '\\')) continue
+      const pn = pathKey(p)
+      if (pn === rootKey || !pn.startsWith(rootKey + '\\')) continue
       if (known.has(pn)) continue
+      known.add(pn)
       items.push({
         name: p.split('\\').pop() || p,
         dirName: p.split('\\').pop() || p,

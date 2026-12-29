@@ -9,8 +9,8 @@ import {
 } from 'node:fs'
 import { join, resolve, dirname, basename, extname } from 'node:path'
 import {
-  SCRIPT_DIRS, bootLog, normPath, naturalCompare, makeSafeRegistry,
-  isScriptWorkspaceDir, parseFileAddress, type WorkspaceLike,
+  SCRIPT_DIRS, bootLog, naturalCompare, makeSafeRegistry,
+  isScriptWorkspaceDir, parseFileAddress, pathKey, type WorkspaceLike,
 } from './shared'
 
 /** 每个文件保留的历史版本上限(超出删最旧;用户拍板 20 份,2026-10-03) */
@@ -62,7 +62,7 @@ export interface HostEnv {
 
 export function createFilesModule(env: HostEnv) {
   const { ctx, json, readBody } = env
-  const { safeRegistryList } = makeSafeRegistry(ctx)
+  const { safeRegistryList, workspaceMainDirectory, workspaceDirectories } = makeSafeRegistry(ctx)
 
   /** compat-fix(2026-12-14): DSH 0.3.0 文件面板可能把绝对路径原样放进 session 地址。
    *  判断解析出的 path 是否已是绝对路径(Windows 盘符 / UNC / POSIX 根),是则不再与工作区拼接。 */
@@ -79,15 +79,16 @@ export function createFilesModule(env: HostEnv) {
   /** 路径安全守卫:目标路径必须位于某个「剧本工作区」目录之下。所有文件接口先过这里。 */
   const guardPath = async (target: string): Promise<{ ok: boolean; workPath?: string; error?: string }> => {
     if (!target || typeof target !== 'string') return { ok: false, error: '缺少路径' }
-    const targetNorm = normPath(resolve(target))
+    const targetKey = pathKey(target)
     const all = await safeRegistryList()
     for (const w of all) {
-      const wp = String(w.path ?? '')
-      if (!wp) continue
-      const wpNorm = normPath(wp)
-      if (targetNorm !== wpNorm && !targetNorm.startsWith(wpNorm + '\\')) continue
-      if (!isScriptWorkspaceDir(wp)) continue
-      return { ok: true, workPath: wp }
+      for (const wp of workspaceDirectories(w)) {
+        const wpKey = pathKey(wp)
+        if (!wpKey) continue
+        if (targetKey !== wpKey && !targetKey.startsWith(wpKey + '\\')) continue
+        if (!isScriptWorkspaceDir(wp)) continue
+        return { ok: true, workPath: wp }
+      }
     }
     return { ok: false, error: '该路径不在任何剧本工作区内（已拒绝）' }
   }
@@ -100,17 +101,23 @@ export function createFilesModule(env: HostEnv) {
     if (pathname === '/api/woody/files/context') {
       const sessionId = String(query.get('sessionId') ?? '')
       const ws = await findWorkspaceBySession(sessionId)
-      if (!ws || !ws.path) {
+      if (!ws) {
         bootLog(`context 查询：sessionId=${sessionId || '(空)'} → 该会话不属于任何工作区`)
         json(res, 200, { isScriptWorkspace: false, reason: '该会话不属于任何工作区' })
         return true
       }
-      const ok = isScriptWorkspaceDir(ws.path)
-      bootLog(`context 查询：sessionId=${sessionId} → 工作区「${ws.title ?? ''}」${ws.path} → ${ok ? '是剧本工作区 ✓' : '缺少剧本骨架 ✗'}`)
+      const workDir = workspaceMainDirectory(ws)
+      if (!workDir) {
+        bootLog(`context 查询：sessionId=${sessionId} → 工作区「${ws.title ?? ''}」没有可用的主目录`)
+        json(res, 200, { isScriptWorkspace: false, reason: '该工作区没有可用的主目录' })
+        return true
+      }
+      const ok = isScriptWorkspaceDir(workDir)
+      bootLog(`context 查询：sessionId=${sessionId} → 工作区「${ws.title ?? ''}」${workDir} → ${ok ? '是剧本工作区 ✓' : '缺少剧本骨架 ✗'}`)
       json(res, 200, {
         isScriptWorkspace: ok,
-        workPath: ok ? ws.path : undefined,
-        workName: ok ? (ws.title || basename(ws.path)) : undefined,
+        workPath: ok ? workDir : undefined,
+        workName: ok ? (ws.title || basename(workDir)) : undefined,
         reason: ok ? undefined : '该工作区目录缺少剧本骨架（大纲/记忆/剧本/细纲/作品资料）',
       })
       return true
@@ -152,14 +159,16 @@ export function createFilesModule(env: HostEnv) {
     if (pathname === '/api/woody/files/is-script') {
       const dir = String(query.get('dir') ?? '')
       if (!dir) { json(res, 200, { isScriptWorkspace: false }); return true }
-      const dirNorm = normPath(resolve(dir))
+      const dirKey = pathKey(dir)
       let hit = false
       for (const w of await safeRegistryList()) {
-        const wp = String(w.path ?? '')
-        if (!wp) continue
-        const wpNorm = normPath(wp)
-        if (dirNorm !== wpNorm && !dirNorm.startsWith(wpNorm + '\\')) continue
-        if (isScriptWorkspaceDir(wp)) { hit = true; break }
+        for (const wp of workspaceDirectories(w)) {
+          const wpKey = pathKey(wp)
+          if (!wpKey) continue
+          if (dirKey !== wpKey && !dirKey.startsWith(wpKey + '\\')) continue
+          if (isScriptWorkspaceDir(wp)) { hit = true; break }
+        }
+        if (hit) break
       }
       json(res, 200, { isScriptWorkspace: hit })
       return true
@@ -346,14 +355,20 @@ export function createFilesModule(env: HostEnv) {
       if (!parsed) { json(res, 200, { isScriptWorkspace: false, reason: '无法识别的文件地址' }); return true }
       if (parsed.scope === 'session') {
         const ws = await findWorkspaceBySession(String(parsed.sessionId ?? ''))
-        if (!ws || !ws.path) {
+        if (!ws) {
           bootLog(`resolve：会话 ${parsed.sessionId} 不属于任何工作区（${parsed.path}）`)
           json(res, 200, { isScriptWorkspace: false, reason: '该会话不属于任何工作区' })
           return true
         }
+        const workDir = workspaceMainDirectory(ws)
+        if (!workDir) {
+          bootLog(`resolve：会话 ${parsed.sessionId} 的工作区「${ws.title ?? ''}」没有可用的主目录`)
+          json(res, 200, { isScriptWorkspace: false, reason: '该工作区没有可用的主目录' })
+          return true
+        }
         // 真实路径 = 工作区目录 + 相对路径;再过 guardPath(前缀钳制 + 五骨架校验)
         // compat-fix(2026-12-14): 绝对路径不再拼接工作区,防止 DSH 0.3.0 地址形态把路径翻倍
-        const abs = isAbsoluteResourcePath(parsed.path) ? resolve(parsed.path) : resolve(join(ws.path, parsed.path))
+        const abs = isAbsoluteResourcePath(parsed.path) ? resolve(parsed.path) : resolve(join(workDir, parsed.path))
         const guard = await guardPath(abs)
         if (!guard.ok) {
           bootLog(`resolve：${abs} 不在剧本工作区内（工作区「${ws.title ?? ''}」缺骨架或路径越界）`)

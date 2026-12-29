@@ -42,6 +42,10 @@ DeepSeek Harness（DSH）桌面版的 AI 剧本创作插件。为短剧编剧提
 
 ## 安装
 
+### 兼容性（1.1.2）
+- DSH 0.4.0-rc.1：已适配工作区环境模型（`defaultEnvironmentId` / `environments`）
+- DSH 0.3：保留旧版 `Workspace.path` 回退兼容
+
 ### 前提
 - 已安装 [DeepSeek Harness 桌面版](https://download.deepseek.com)
 
